@@ -18,7 +18,6 @@
 
 
 require "set"
-require "strscan"
 require "addressable/version"
 require "addressable/uri"
 
@@ -63,6 +62,11 @@ module Addressable
     rescue RegexpError
       false
     end
+    # Whether String#byteindex, from Ruby 3.2, can find each expression in a
+    # pattern by byte offset. Earlier Rubies use StringScanner instead, so
+    # only they need strscan.
+    BYTE_OFFSET_SEARCH = "".respond_to?(:byteindex)
+    require "strscan" unless BYTE_OFFSET_SEARCH
     # A "#" after the one that starts a fragment, as written or as expansion
     # encodes it.
     NUMBER_SIGN_EITHER_FORM = "(?:\\#|%23)"
@@ -99,7 +103,8 @@ module Addressable
     LABEL_DELIMITER = /[:\/?#\[\]@!$&'()*+,;=]/
     private_constant :RESERVED_OPERATORS, :VALID_EXPRESSION, :TEMPLATE_TOKEN,
       :LITERAL_ENCODE, :NUMBER_SIGN_EITHER_FORM, :LITERAL_TOKEN,
-      :GROUP_NAME_CAN_START_WITH_DOT, :HEX_DIGITS, :LABEL_DELIMITER
+      :GROUP_NAME_CAN_START_WITH_DOT, :BYTE_OFFSET_SEARCH, :HEX_DIGITS,
+      :LABEL_DELIMITER
 
     NO_MAPPING = Object.new.freeze
     private_constant :NO_MAPPING
@@ -1242,15 +1247,28 @@ module Addressable
     # @return [String] The pattern with each literal replaced.
     def map_literals(pattern)
       result = "".dup
-      # StringScanner works in byte offsets; character offsets would make
-      # this quadratic for a pattern with non-ASCII characters.
-      scanner = StringScanner.new(pattern)
-      while (text = scanner.scan_until(EXPRESSION))
-        expression = scanner.matched
-        literal = text.byteslice(0, text.bytesize - expression.bytesize)
-        result << yield(literal, expression) << expression
+      # Work in byte offsets; character offsets would make this quadratic for
+      # a pattern with non-ASCII characters.
+      if BYTE_OFFSET_SEARCH
+        position = 0
+        while (start = pattern.byteindex(EXPRESSION, position))
+          expression = $&
+          literal = pattern.byteslice(position, start - position)
+          result << yield(literal, expression) << expression
+          position = start + expression.bytesize
+        end
+        result << yield(
+          pattern.byteslice(position, pattern.bytesize - position), nil
+        )
+      else
+        scanner = StringScanner.new(pattern)
+        while (text = scanner.scan_until(EXPRESSION))
+          expression = scanner.matched
+          literal = text.byteslice(0, text.bytesize - expression.bytesize)
+          result << yield(literal, expression) << expression
+        end
+        result << yield(scanner.rest, nil)
       end
-      result << yield(scanner.rest, nil)
     end
 
     ##
@@ -1908,17 +1926,27 @@ module Addressable
     #   operator and its variable list, and whether the text after it could
     #   start with a comma.
     def expression_followers(escaped_pattern)
-      # StringScanner works in byte offsets; character offsets would make
-      # this quadratic for a pattern with non-ASCII characters.
-      scanner = StringScanner.new(escaped_pattern)
+      # Work in byte offsets; character offsets would make this quadratic for
+      # a pattern with non-ASCII characters.
       expressions = []
-      while scanner.skip_until(EXPRESSION)
-        finish = scanner.pos
-        expressions << [
-          [scanner[0], scanner[1], scanner[2]],
-          finish - scanner.matched_size,
-          finish
-        ]
+      if BYTE_OFFSET_SEARCH
+        position = 0
+        while (start = escaped_pattern.byteindex(EXPRESSION, position))
+          expression = $&
+          finish = start + expression.bytesize
+          expressions << [[expression, $1, $2], start, finish]
+          position = finish
+        end
+      else
+        scanner = StringScanner.new(escaped_pattern)
+        while scanner.skip_until(EXPRESSION)
+          finish = scanner.pos
+          expressions << [
+            [scanner[0], scanner[1], scanner[2]],
+            finish - scanner.matched_size,
+            finish
+          ]
+        end
       end
       # Expressions can match nothing, so the text after an expression could
       # start with a comma if the expression directly after it could, or if

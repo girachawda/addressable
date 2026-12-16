@@ -3300,3 +3300,96 @@ describe Addressable::Template, "when building its regexp" do
     end
   end
 end
+
+describe Addressable::Template, "finding expressions" do
+  # Ruby 3.2 and later find each expression with String#byteindex, and
+  # earlier Rubies with StringScanner.
+  byte_offset_search = Addressable::Template.const_get(:BYTE_OFFSET_SEARCH)
+
+  [byte_offset_search, false].uniq.each do |search|
+    name = search ? "String#byteindex" : "StringScanner"
+
+    it "expands, partially expands and extracts with #{name}" do
+      unless search
+        require "strscan"
+        expect(StringScanner).to receive(:new).at_least(:once).and_call_original
+      end
+      stub_const("Addressable::Template::BYTE_OFFSET_SEARCH", search)
+      template = Addressable::Template.new(
+        "http://example.com/é/{a}{b}é{+c},{?d,e}"
+      )
+      uri = "http://example.com/%C3%A9/xy%2Cz%C3%A9/c,?d=1"
+      expect(template.expand(
+        "a" => "x", "b" => "y,z", "c" => "/c", "d" => "1"
+      ).to_str).to eq(uri)
+      expect(template.partial_expand("b" => "y").pattern).to eq(
+        "http://example.com/é/{a}yé{+c},{?d,e}"
+      )
+      # The later of adjacent expressions takes the value.
+      expect(template.extract(uri)).to eq(
+        "a" => nil, "b" => "xy,z", "c" => "/c", "d" => "1", "e" => nil
+      )
+    end
+
+    it "handles literals without expressions and unusual encodings with #{name}" do
+      unless search
+        require "strscan"
+        expect(StringScanner).to receive(:new).at_least(:once).and_call_original
+      end
+      stub_const("Addressable::Template::BYTE_OFFSET_SEARCH", search)
+
+      literal_only = Addressable::Template.new("http://example.com/é/中")
+      expect(literal_only.expand({}).to_str).to eq(
+        "http://example.com/%C3%A9/%E4%B8%AD"
+      )
+      expect(literal_only.extract("http://example.com/é/中")).to eq({})
+
+      # Binary and Shift_JIS (where a multibyte character's trailing byte can
+      # be "{" or "}") keep their byte offsets and encoding behaviour.
+      binary = Addressable::Template.new("\xC3\xA9/{a}".b)
+      expect(binary.expand("a" => "x").to_str).to eq("%C3%A9/x")
+      expect(binary.extract("%C3%A9/x")).to eq("a" => "x")
+
+      sjis_pattern = "\x81\x7B/{a}/\x81\x7D".dup.force_encoding(Encoding::Shift_JIS)
+      sjis = Addressable::Template.new(sjis_pattern)
+      expect(sjis.expand("a" => "x").to_str).to eq("%81{/x/%81}")
+      expect(sjis.partial_expand("a" => "x").pattern).to eq(
+        "\x81\x7B/x/\x81\x7D".dup.force_encoding(Encoding::Shift_JIS)
+      )
+      expect(sjis.to_regexp.encoding).to eq(Encoding::Shift_JIS)
+      expect(sjis.variables).to eq(["a"])
+    end
+  end
+
+  if byte_offset_search
+    it "doesn't load strscan" do
+      # A new process, since the specs' own gems may load strscan. The
+      # script is ASCII, since a -e script takes the locale's encoding.
+      script = <<-'RUBY'
+        loaded = lambda do
+          $LOADED_FEATURES.any? { |f| File.basename(f, ".*") == "strscan" } ||
+            !!defined?(StringScanner)
+        end
+        before = loaded.call
+        require "addressable/template"
+        template = Addressable::Template.new(
+          "http://example.com/\u00E9/{a}{b}{?c}"
+        )
+        template.expand("a" => "x", "c" => "y")
+        template.partial_expand("a" => "x")
+        template.extract("http://example.com/%C3%A9/x?c=y")
+        print [before, loaded.call].inspect
+      RUBY
+      load_path = [File.expand_path("../../lib", __dir__)] +
+        %w[public_suffix idn-ruby].map { |gem| Gem.loaded_specs[gem] }.
+          compact.flat_map(&:full_require_paths)
+      command = [RbConfig.ruby] + load_path.map { |path| "-I#{path}" } +
+        ["-e", script]
+      output = IO.popen(
+        {"RUBYOPT" => nil}, command, err: [:child, :out], &:read
+      )
+      expect($?.exitstatus).to eq(0), "subprocess failed:\n#{output}"
+      expect(output).to end_with("[false, false]")
+    end
+  end
+end

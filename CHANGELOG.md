@@ -1,5 +1,11 @@
 # Changelog
 
+## Addressable 2.10.1 (unreleased) <a name="v2.10.1">
+
+### `Addressable::Template`
+
+- Stop loading `strscan` on Ruby 3.2 and later
+
 ## Addressable 2.10.0 <a name="v2.10.0">
 
 ### Breaking changes
